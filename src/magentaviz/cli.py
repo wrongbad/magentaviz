@@ -14,8 +14,6 @@ import os
 from pathlib import Path
 from secrets import token_bytes
 import select
-import subprocess
-import sys
 from tempfile import TemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -23,10 +21,12 @@ import traceback
 from urllib.parse import unquote
 import webbrowser
 
-from .live_video_feed import VIDEO_CONTROLS, VIDEO_LIMITS, start_video
-from .model_paths import DEFAULT_CHECKPOINT, checkpoint_ready
-from .omni import MRT3_REPO, omni_backend
+from .audio_devices import device_identity, scan_devices
+from .live_video_feed import VIDEO_LIMITS, VIDEO_OPTIONS, VIDEO_SIZES, manage_video
+from .model_paths import DEFAULT_CHECKPOINT
+from .omni import MRT3_REPO, music_server_url, omni_backend
 from .pcm_steering import HOP as FRAME_SAMPLES, PCMFeatures, RATE
+from .preferences import Preferences
 
 WEB = files("magentaviz.web")
 PCM_FRAME_BYTES = FRAME_SAMPLES * 4
@@ -69,8 +69,12 @@ def validate(value):
     for key, val in value.items():
         if key == "calibrate":
             valid = val is True and len(value) == 1
-        elif key in ("play", "monitor_input", "video_playing"):
+        elif key in ("play", "monitor_input", "video_playing", "video_enabled"):
             valid = type(val) is bool
+        elif key in ("input_device", "output_device"):
+            valid = val is None or (type(val) is int and val >= 0)
+        elif key == "video_size":
+            valid = type(val) is int and val in VIDEO_SIZES
         elif key == "input_mode":
             valid = val in ("mic", "file")
         elif key == "prompt":
@@ -157,10 +161,16 @@ class TimedPlayback:
 
 
 class Player:
-    def __init__(self, args, port, video=None):
+    def __init__(self, args, music_server, video, preferences):
         self.args = args
-        self.port = port
+        self.music_server = music_server
         self.video = video
+        self.preferences = preferences
+        self.audio_devices, self.audio_device_error = scan_devices()
+        self.devices = {
+            f"{kind}_device": self.initial_device(kind)
+            for kind in ("input", "output")
+        }
         self.music_model = None
         self.params = {**DEFAULTS, "prompt": args.prompt}
         self.play = args.autoplay
@@ -185,6 +195,27 @@ class Player:
         self.quit = Event()
         self.stop = Event()
 
+    def initial_device(self, kind):
+        key = f"{kind}_device"
+        override = getattr(self.args, key)
+        if override is not None:
+            return override
+        saved = self.preferences.values.get(key)
+        return next((device["id"] for device in self.audio_devices
+                     if device[kind] and device_identity(device) == saved), None)
+
+    def device_preferences(self, changes):
+        preferences = {}
+        for key, kind in (("input_device", "input"), ("output_device", "output")):
+            if key not in changes:
+                continue
+            index = changes[key]
+            device = next((item for item in self.audio_devices if item["id"] == index and item[kind]), None)
+            if index is not None and device is None:
+                raise ValueError(f"The selected {kind} audio device is unavailable.")
+            preferences[key] = device_identity(device) if device is not None else None
+        return preferences
+
     def hardware_latency_samples(self):
         if self.roundtrip_samples is not None:
             return self.roundtrip_samples
@@ -196,12 +227,15 @@ class Player:
             source_changed = input_mode != self.params["input_mode"]
             if source_changed:
                 changes.setdefault("monitor_input", input_mode == "file")
-            video_keys = changes.keys() & VIDEO_CONTROLS
+            device_preferences = self.device_preferences(changes)
+            devices_changed = any(self.devices[key] != changes[key] for key in device_preferences)
+            if device_preferences:
+                self.preferences.save(device_preferences)
+                self.devices = {**self.devices, **{key: changes.pop(key) for key in device_preferences}}
+            video_keys = changes.keys() & VIDEO_OPTIONS
             if video_keys:
-                if self.video is None:
-                    raise ValueError("Start Magentaviz with video enabled to change video settings.")
                 self.video.update({key: changes.pop(key) for key in video_keys})
-                if not changes:
+                if not changes and not devices_changed:
                     return
             if changes.pop("calibrate", False):
                 if not self.calibrating:
@@ -215,7 +249,9 @@ class Player:
                 if requested:
                     self.error = ""
                 self.play = requested
-            if source_changed:
+            if devices_changed:
+                self.roundtrip_samples = self.spread_samples = None
+            if source_changed or devices_changed:
                 self.latency_history.clear()
                 self.error = ""
                 if not self.calibrating:
@@ -281,7 +317,9 @@ class Player:
                 "params": self.params, "play": self.play, "phase": phase,
                 "sample_rate_hz": RATE,
                 "music_model": self.music_model,
-                **(self.video.status() if self.video else {"video": None}),
+                **self.video.status(),
+                "audio_devices": self.audio_devices, "audio_device_error": self.audio_device_error,
+                "selected_devices": self.devices,
                 "model_settings_pending": pending and not timed_out,
                 "model_settings_error": "No confirmation from Magenta" if timed_out else "",
                 "error": self.error, "input_device": self.input_device,
@@ -363,7 +401,8 @@ class Player:
     def audio_stream_settings(self, file_mode=False):
         import sounddevice as sd
 
-        devices = (self.args.input_device, self.args.output_device)
+        selected = self.devices
+        devices = selected["input_device"], selected["output_device"]
         sink = sd.query_devices(devices[1], "output")
         self.output_device = sink["name"]
         output_channels = min(2, sink["max_output_channels"])
@@ -386,6 +425,7 @@ class Player:
 
         if self.quit.is_set():
             return
+        selected = self.devices
         audio = self.audio_stream_settings()
         result = measure_round_trip(
             lambda callback: sd.Stream(**audio, callback=callback),
@@ -393,7 +433,8 @@ class Player:
         )
         if result is not None:
             with self.lock:
-                self.roundtrip_samples, self.spread_samples, _ = result
+                if selected is self.devices:
+                    self.roundtrip_samples, self.spread_samples, _ = result
 
     async def stream(self, audio_file=None):
         import numpy as np
@@ -403,11 +444,10 @@ class Player:
 
         if self.stop.is_set():
             return
-        url = f"ws://127.0.0.1:{self.port}/v1/realtime"
         try:
-            ws = await connect(url, proxy=None, open_timeout=3, close_timeout=0.5)
+            ws = await connect(self.music_server, proxy=None, open_timeout=3, close_timeout=0.5)
         except (OSError, TimeoutError):
-            raise RuntimeError(f"MRT3 is unavailable at {url}.") from None
+            raise RuntimeError("Could not connect to the MRT3 websocket.") from None
 
         event_ids = count()
         pending_settings = {}
@@ -451,8 +491,7 @@ class Player:
             file_mode = audio_file is not None
             if file_mode:
                 audio_file.seek(0)
-            if self.video:
-                self.video.playback_delay = CONTENT_LEAD_FRAMES * CHUNK_MS / 1000 if file_mode else 0
+            video_delay = CONTENT_LEAD_FRAMES * CHUNK_MS / 1000 if file_mode else 0
             audio = self.audio_stream_settings(file_mode)
             output_channels = audio["channels"] if file_mode else audio["channels"][1]
             monitor_buffer = np.empty((FRAME_SAMPLES, output_channels), dtype=np.float32)
@@ -599,8 +638,8 @@ class Player:
 
             async def play_audio():
                 nonlocal received, file_drained
-                features = PCMFeatures() if self.video else None
-                video_session = token_bytes(8) if self.video else None
+                features = None
+                video_session = token_bytes(8)
                 while True:
                     event = await receive()
                     if event["type"] == "session.updated":
@@ -629,10 +668,16 @@ class Player:
                         self.frame_turnaround.append(turnaround_ms)
                         self.latency_history.append((now, turnaround_ms + hardware_ms))
                         received += 1
-                        if features is not None:
+                        feed = self.video.feed
+                        if feed is not None:
+                            if features is None:
+                                features = PCMFeatures()
                             steering = features.update(stereo)
-                            if self.video.settings["video_playing"]:
-                                self.video.send_pcm_features(video_session, now, steering)
+                            if feed.settings["video_playing"]:
+                                feed.playback_delay = video_delay
+                                feed.send_pcm_features(video_session, now, steering)
+                        else:
+                            features = None
                         if len(self.frames) >= queue_limit:
                             self.playback_drops += 1
                             if scheduled:
@@ -720,8 +765,12 @@ class Panel(BaseHTTPRequestHandler):
             self.send_json(200, self.server.player.status())
         elif self.path == "/api/meters":
             self.stream_meters()
-        elif self.path == "/api/video.mjpg" and self.server.player.video:
-            self.stream_video(self.server.player.video)
+        elif self.path == "/api/video.mjpg":
+            feed = self.server.player.video.feed
+            if feed is None:
+                self.send_error(404)
+            else:
+                self.stream_video(feed)
         else:
             assets = {
                 "/": ("index.html", "text/html"),
@@ -786,8 +835,8 @@ class Panel(BaseHTTPRequestHandler):
         self.send_json(200, self.server.player.status())
 
 
-def serve_panel(args, port, video=None, music_model=None):
-    player = Player(args, port, video)
+def serve_panel(args, music_server, video, preferences, music_model):
+    player = Player(args, music_server, video, preferences)
     player.music_model = music_model
     worker = Thread(target=player.run, name="audio-client")
     with ThreadingHTTPServer(("127.0.0.1", args.port), Panel) as server:
@@ -815,22 +864,23 @@ def main():
     parser.add_argument("--no-browser", action="store_true", help="Print the controls URL without opening it.")
     parser.add_argument("--autoplay", action="store_true", help="Start audio as soon as MRT3 is ready.")
     parser.add_argument("--port", type=int, default=0, help="Loopback HTTP port, 0 chooses a free port.")
-    parser.add_argument("--list-devices", action="store_true", help="List PortAudio devices and exit.")
-    parser.add_argument("--input-device", help="PortAudio capture device index or name.")
-    parser.add_argument("--output-device", "--device", help="PortAudio playback device index or name.")
-    parser.add_argument("--server-port", type=int, metavar="PORT",
-                        help="Attach to an existing SGLang Omni realtime server on this loopback port.")
+    parser.add_argument("--list-devices", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--input-device", help=argparse.SUPPRESS)
+    parser.add_argument("--output-device", "--device", help=argparse.SUPPRESS)
+    server_options = parser.add_mutually_exclusive_group()
+    server_options.add_argument("--music-server", metavar="URL",
+                                help="Connect to an existing SGLang Omni realtime server. "
+                                     "Bare local addresses use ws; other hosts use wss.")
+    server_options.add_argument("--server-port", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--model-path", default=MRT3_REPO,
                         help="Hugging Face model ID or local MRT3 weights for the managed server.")
     parser.add_argument("--buffer-chunks", type=int, choices=range(1, 9), default=2,
                         metavar="1–8", help="Number of 40 ms chunks queued ahead (default 2).")
     parser.add_argument("--prompt", default=DEFAULTS["prompt"], help="Initial style prompt.")
-    parser.add_argument("--video", action=argparse.BooleanOptionalAction, default=True,
-                        help="Stream audio-reactive Klein video (enabled by default).")
+    parser.add_argument("--video", action=argparse.BooleanOptionalAction, help=argparse.SUPPRESS)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT,
                         help="Path to the prepared Klein INT8 checkpoint.")
-    parser.add_argument("--video-size", type=int, choices=(256, 384), default=384,
-                        help="Cap the longest FLUX render edge (default 384).")
+    parser.add_argument("--video-size", type=int, choices=VIDEO_SIZES, help=argparse.SUPPRESS)
     # Match the midpoint of the power curve in the video panel.
     parser.add_argument("--video-alpha", "--video-sigma", type=float, default=0.5 ** 0.35,
                         help="Base noise mix and denoising timestep (0–1).")
@@ -849,6 +899,10 @@ def main():
     try:
         validate({"prompt": args.prompt, "video_prompt": args.video_prompt,
                   "video_alpha": args.video_alpha})
+        address = args.music_server
+        if args.server_port is not None:
+            address = f"127.0.0.1:{args.server_port}"
+        endpoint = music_server_url(address) if address is not None else None
     except ValueError as exc:
         parser.error(str(exc))
     for name in ("input_device", "output_device"):
@@ -862,15 +916,10 @@ def main():
         return
 
     try:
-        if args.video and not checkpoint_ready(args.checkpoint):
-            result = subprocess.run([
-                sys.executable, "-m", "magentaviz.prepare_int8", "--checkpoint", str(args.checkpoint),
-            ])
-            if result.returncode:
-                raise RuntimeError("Klein checkpoint preparation failed. Check its output above.")
-        with omni_backend(args.server_port, args.model_path) as (port, music_model):
-            with start_video(args) as video:
-                serve_panel(args, port, video, music_model)
+        preferences = Preferences()
+        with omni_backend(endpoint, args.model_path) as (music_server, music_model):
+            with manage_video(args, preferences) as video:
+                serve_panel(args, music_server, video, preferences, music_model)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except (OSError, RuntimeError) as exc:

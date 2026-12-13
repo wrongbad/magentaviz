@@ -2,12 +2,14 @@
 
 import argparse
 from pathlib import Path
+import signal
 from tempfile import TemporaryDirectory
 
 from .model_paths import DEFAULT_CHECKPOINT, FLUX_REPO, checkpoint_ready
 
 
 def main():
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT,
                         help="Directory for the prepared checkpoint.")

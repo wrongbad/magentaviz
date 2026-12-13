@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Condition, Thread
 from time import monotonic
 
+from .model_paths import checkpoint_ready
 from .pcm_steering import JPEG_HEADER, PCM_STEERING_FORMAT
 
 MAX_PACKET_BYTES = 128 * 1024
@@ -25,28 +26,32 @@ VIDEO_PROMPT_KEYS = {"video_prompt", "video_negative_prompt"}
 VIDEO_CONTROLS = VIDEO_LIMITS.keys() | VIDEO_PROMPT_KEYS | {
     "video_dimensions", "video_playing",
 }
+VIDEO_OPTIONS = VIDEO_CONTROLS | {"video_enabled", "video_size"}
+VIDEO_SIZES = (256, 384)
 DEFAULT_NEGATIVE_PROMPT = "people, humans"
 
 
+def video_settings(args, size):
+    return {
+        "video_prompt": args.video_prompt,
+        "video_negative_prompt": DEFAULT_NEGATIVE_PROMPT,
+        "video_alpha": args.video_alpha,
+        "video_smoothing": VIDEO_LIMITS["video_smoothing"][1] / 2,
+        "video_dimensions": [size, size],
+        "video_playing": True,
+    }
+
+
 class VideoFeed:
-    def __init__(self, receiver, sender, worker, directory, args):
+    def __init__(self, receiver, sender, directory, args, settings):
         self.receiver = receiver
         self.sender = sender
         self.vector_path = str(directory / "vectors")
-        self.worker = worker
+        self.worker = None
         self.delay = args.video_delay_ms / 1000
         self.playback_delay = 0
-        self.size_limit = args.video_size
         self.settings_path = directory / "settings.json"
-        self.settings = {
-            "video_prompt": args.video_prompt,
-            "video_negative_prompt": DEFAULT_NEGATIVE_PROMPT,
-            "video_alpha": args.video_alpha,
-            "video_smoothing": VIDEO_LIMITS["video_smoothing"][1] / 2,
-            "video_dimensions": [self.size_limit, self.size_limit],
-            "video_playing": True,
-            "prompt_id": 0,
-        }
+        self.settings = {**settings, "prompt_id": 0}
         self.prompt_result = {}
         self.published_at = deque(maxlen=120)
         self.ready = False
@@ -56,8 +61,6 @@ class VideoFeed:
         self.closed = False
 
     def update(self, changes):
-        if "video_dimensions" in changes and max(changes["video_dimensions"]) > self.size_limit:
-            raise ValueError(f"The video is capped at {self.size_limit} pixels.")
         with self.condition:
             settings = {**self.settings, **changes}
             if changes.keys() & VIDEO_PROMPT_KEYS:
@@ -91,7 +94,6 @@ class VideoFeed:
                 "video": phase,
                 "video_model": self.prompt_result.get("model"),
                 "video_settings": {key: self.settings[key] for key in VIDEO_CONTROLS},
-                "video_size_limit": self.size_limit,
                 "video_has_frame": bool(self.frame),
                 "video_fps": sum(t > since for t in self.published_at),
                 "video_prompt_pending": code is None and not current_result,
@@ -145,11 +147,7 @@ class VideoFeed:
 
 
 @contextmanager
-def start_video(args):
-    if not args.video:
-        yield None
-        return
-
+def start_video(args, settings=None):
     with (
         TemporaryDirectory(prefix="magentaviz-", dir="/tmp") as temporary_directory,
         socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver,
@@ -157,7 +155,7 @@ def start_video(args):
     ):
         directory = Path(temporary_directory)
         receiver.bind(str(directory / "jpeg"))
-        feed = VideoFeed(receiver, sender, None, directory, args)
+        feed = VideoFeed(receiver, sender, directory, args, settings or video_settings(args, args.video_size))
         feed.update({})
         feed.worker = worker = subprocess.Popen([
             sys.executable, "-m", "magentaviz.live_video", str(directory),
@@ -171,12 +169,141 @@ def start_video(args):
             with feed.condition:
                 feed.closed = True
                 feed.condition.notify_all()
-            with suppress(ProcessLookupError):
-                os.killpg(worker.pid, signal.SIGTERM)
-            try:
-                worker.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    os.killpg(worker.pid, signal.SIGKILL)
-                worker.wait()
+            stop_process(worker)
             thread.join()
+
+
+def stop_process(process):
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+class VideoController:
+    def __init__(self, args, preferences):
+        self.args = args
+        self.preferences = preferences
+        saved = preferences.values
+        self.enabled = args.video if args.video is not None else saved.get("video_enabled") is not False
+        saved_size = saved.get("video_size")
+        self.size = args.video_size or (saved_size if type(saved_size) is int and saved_size in VIDEO_SIZES else 384)
+        self.settings = video_settings(args, self.size)
+        self.condition = Condition()
+        self.closed = False
+        self.revision = 0
+        self.feed = None
+        self.phase = "Loading Klein video…"
+        self.error = ""
+
+    def update(self, changes):
+        with self.condition:
+            enabled = changes.get("video_enabled", self.enabled)
+            size = changes.get("video_size", self.size)
+            settings = {key: value for key, value in changes.items() if key in VIDEO_CONTROLS}
+            if "video_dimensions" in settings and max(settings["video_dimensions"]) > size:
+                raise ValueError(f"The video is capped at {size} pixels.")
+            if size != self.size and "video_dimensions" not in settings:
+                dimensions = self.settings["video_dimensions"]
+                scale = size / max(dimensions)
+                settings["video_dimensions"] = [max(32, round(edge * scale / 32) * 32) for edge in dimensions]
+            preferences = {key: changes[key] for key in ("video_enabled", "video_size") if key in changes}
+            if preferences:
+                self.preferences.save(preferences)
+            if self.feed is not None and enabled == self.enabled and settings:
+                self.feed.update(settings)
+            self.settings = {**self.settings, **settings}
+            self.size = size
+            if enabled != self.enabled:
+                self.enabled = enabled
+                self.revision += 1
+                self.phase = "Loading Klein video…"
+                self.error = ""
+                self.feed = None
+                self.condition.notify_all()
+
+    def status(self):
+        with self.condition:
+            status = {
+                "video_enabled": self.enabled,
+                "video": self.phase if self.enabled else "Off",
+                "video_settings": self.settings,
+                "video_size_limit": self.size,
+                "video_error": self.error,
+                "video_prompt_pending": self.enabled and not self.error,
+            }
+            if self.feed is not None:
+                status.update(self.feed.status())
+            return status
+
+    def cancelled(self, revision):
+        return self.closed or self.revision != revision
+
+    def prepare(self, revision):
+        if checkpoint_ready(self.args.checkpoint):
+            return
+        with self.condition:
+            self.phase = "Preparing Klein weights…"
+        process = subprocess.Popen([
+            sys.executable, "-m", "magentaviz.prepare_int8", "--checkpoint", str(self.args.checkpoint),
+        ], start_new_session=True)
+        try:
+            with self.condition:
+                while process.poll() is None and not self.cancelled(revision):
+                    self.condition.wait(timeout=0.25)
+                if not self.cancelled(revision) and process.returncode:
+                    raise RuntimeError("Klein checkpoint preparation failed. See terminal output.")
+        finally:
+            stop_process(process)
+
+    def run(self):
+        attempted = -1
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.closed or (self.enabled and self.revision != attempted))
+                if self.closed:
+                    return
+                attempted = self.revision
+            try:
+                self.prepare(attempted)
+                with self.condition:
+                    if self.cancelled(attempted):
+                        continue
+                    self.phase = "Loading Klein video…"
+                    settings = self.settings
+                with start_video(self.args, settings) as feed:
+                    with self.condition:
+                        if self.cancelled(attempted):
+                            continue
+                        feed.update({key: value for key, value in self.settings.items() if settings[key] != value})
+                        self.feed = feed
+                        while feed.worker.poll() is None and not self.cancelled(attempted):
+                            self.condition.wait(timeout=0.25)
+                        if not self.cancelled(attempted):
+                            raise RuntimeError(f"Video worker exited ({feed.worker.returncode}). See terminal output.")
+            except (OSError, RuntimeError) as exc:
+                with self.condition:
+                    if not self.cancelled(attempted):
+                        self.phase = "Video unavailable"
+                        self.error = str(exc)
+            finally:
+                with self.condition:
+                    self.feed = None
+
+
+@contextmanager
+def manage_video(args, preferences):
+    controller = VideoController(args, preferences)
+    thread = Thread(target=controller.run, name="video-controller")
+    thread.start()
+    try:
+        yield controller
+    finally:
+        with controller.condition:
+            controller.closed = True
+            controller.condition.notify_all()
+        thread.join()

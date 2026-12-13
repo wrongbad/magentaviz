@@ -21,21 +21,16 @@ First launch downloads [MRT3](https://huggingface.co/google/magenta-realtime-3),
 
 Click **music** in the browser to start a jam. Use the menu button to open the drawer and **video** to pause or resume visuals. Ctrl+C shuts down the app and the server it started.
 
-```bash
-magentaviz --list-devices
-magentaviz --input-device 6 --output-device 7
-magentaviz --video-size 256
-magentaviz --no-video
-```
-
 To reuse local weights, pass `--model-path PATH` for MRT3 and `--checkpoint PATH` for a prepared FLUX transformer. Use `magentaviz-prepare --checkpoint PATH` to prepare FLUX separately. Upgrading from 0.1 prepares a fresh FLUX checkpoint for the shared dependency stack.
 
 ## Controls
 
-- **Input.** Choose the microphone or select an audio file the browser can decode. The browser sends 48 kHz stereo PCM to the local client. Input monitoring defaults on for files and off for the microphone. Changing the source or file during playback restarts the jam automatically. Click **music** again after a file finishes to replay it.
-- **Music.** Edit the style prompt or adjust the accompaniment settings while playing. Prompt edits apply after a one-second pause. Input gain affects what MRT3 hears, and volume controls the accompaniment mix.
-- **Video.** The view fills the browser behind the drawer. The longest edge defaults to 384 pixels, and the shorter edge follows the viewport aspect ratio rounded to a multiple of 32. **Music theme → music tempo** changes smoothing, and **morphing → immediate** changes how strongly each update moves the image. Image and negative prompt edits update automatically. The negative prompt is a text instruction to the same encoder.
+- **Input.** Choose a microphone device or select an audio file the browser can decode. The browser sends 48 kHz stereo PCM to the local client. Input monitoring defaults on for files and off for the microphone. Changing the source, microphone, or file during playback restarts the jam automatically. Click **music** again after a file finishes to replay it.
+- **Music.** Choose the playback device under **output device**. Edit the style prompt or adjust accompaniment settings while playing. Prompt edits apply after a one-second pause. Input gain affects what MRT3 hears, and volume controls the accompaniment mix.
+- **Video.** Choose a 256 or 384 pixel render cap in the drawer. The shorter edge follows the viewport aspect ratio, rounded to a multiple of 32. Turn off **enable visuals** to release the renderer's GPU memory. The toolbar's **video** button pauses the image. **Music theme → music tempo** changes smoothing, and **morphing → immediate** sets how strongly each update moves the image. Image and negative prompt edits apply automatically.
 - **Timing.** The graph plots recent round-trip estimates alongside hardware latency and the 200 ms model budget. The initial hardware estimate is 120 ms. To measure it, connect your output to your input through a loopback cable or speaker and mic, turn off input monitoring, and click **calibrate**. If music was playing, it resumes afterward.
+
+Device choices, render size, and whether visuals are enabled carry over to the next launch.
 
 ## How the video reacts
 
@@ -51,15 +46,17 @@ Magentaviz installs stock SGLang Omni alongside the renderer in the same Python 
 python -m sglang_omni.cli serve --model-path google/magenta-realtime-3 \
   --variant session --enable-realtime --host 127.0.0.1 --port 8000 --max_sessions 1
 # In another terminal with Magentaviz installed
-magentaviz --server-port 8000
+magentaviz --music-server localhost:8000
 ```
+
+For bare addresses, loopback defaults to `ws://` and other hosts default to `wss://`. Ports 80 and 443 select plain WebSocket and TLS respectively. You can also pass an explicit WebSocket or HTTP(S) URL. An omitted path defaults to `/v1/realtime`.
 
 ## Troubleshooting
 
-- **Omni fails to start.** Check the server output in the terminal. For a separately managed server, confirm it uses `--variant session --enable-realtime` and that `--server-port` matches.
+- **Omni fails to start.** Check the server output in the terminal. For a separately managed server, confirm it uses `--variant session --enable-realtime` and that the `--music-server` URL matches.
 - **Video is waiting for audio.** Start music, then play an input signal or select a file. The first FLUX launch may take longer while the kernels compile.
-- **CUDA out of memory.** Check GPU usage and whether another copy of Omni or the renderer is still running. Try `--video-size 256` to reduce activation memory or `--no-video` to run only the accompaniment.
-- **Audio does not start.** Check `--list-devices`, try explicit device indices, and confirm the chosen hardware or desktop sound server can open a 48 kHz stream.
+- **CUDA out of memory.** Choose **256 pixels** in the video drawer or turn off **enable visuals** to run only the accompaniment. Check whether another copy of Omni or the renderer is running.
+- **Audio does not start.** Check the input and output device selections in the drawer. Confirm the chosen devices can open a 48 kHz stream.
 
 ## Development
 

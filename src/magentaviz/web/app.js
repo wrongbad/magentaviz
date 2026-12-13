@@ -215,46 +215,79 @@ function setPlaybackIcon(id, label, active) {
   button.setAttribute('aria-label', `${active ? 'Pause' : 'Play'} ${label}`);
 }
 
+const pendingOptions = new Set();
+
+function renderDevice(kind, devices, selected, disabled) {
+  const select = el(`${kind}-device`);
+  const choices = devices.filter(device => device[kind]);
+  const signature = JSON.stringify(choices);
+  if (select.dataset.choices !== signature) {
+    select.replaceChildren(new Option('System default', ''), ...choices.map(device =>
+      new Option(`${device.name} (${device.host})`, device.id)));
+    select.dataset.choices = signature;
+  }
+  if (!pendingOptions.has(select.id)) {
+    select.value = selected ?? '';
+    if (select.selectedIndex < 0) select.value = '';
+  }
+  select.disabled = disabled || pendingOptions.has(select.id);
+}
+
+function renderVideo(s) {
+  const enabled = s.video_enabled;
+  const enableControl = el('video-enabled');
+  if (!pendingOptions.has(enableControl.id)) enableControl.checked = enabled;
+  enableControl.disabled = pendingOptions.has(enableControl.id);
+
+  const settings = s.video_settings;
+  const sizeControl = el('video-size');
+  if (!pendingOptions.has(sizeControl.id)) sizeControl.value = s.video_size_limit;
+  sizeControl.disabled = pendingOptions.has(sizeControl.id);
+  if (s.video_size_limit !== videoSizeLimit) {
+    videoSizeLimit = s.video_size_limit;
+    requestedVideoDimensions = settings.video_dimensions;
+    updateVideoSize();
+  }
+
+  el('video-model').textContent = s.video_model ?? (enabled ? 'loading…' : 'disabled');
+  el('video').hidden = !enabled;
+  const transport = el('video-transport');
+  transport.hidden = !enabled;
+  transport.disabled = !s.video_model;
+  videoPlaying = settings.video_playing;
+  setPlaybackIcon('video-transport', 'video', videoPlaying);
+  const videoStatus = el('video-status');
+  const fps = s.video_fps ?? 0;
+  const live = s.video === 'Live' && s.play && videoPlaying && fps > 0;
+  const dimensions = videoImage.naturalWidth
+    ? [videoImage.naturalWidth, videoImage.naturalHeight] : settings.video_dimensions;
+  videoStatus.dataset.live = live;
+  videoStatus.textContent = live ? `${dimensions.join('x')} @ ${fps}fps`
+    : s.video === 'Live' ? (s.play ? 'Waiting for frames' : 'Paused') : s.video;
+
+  el('video_prompt').closest('.video-controls').hidden = !enabled;
+  if (!videoInitialized) {
+    el('video_prompt').value = settings.video_prompt;
+    el('video_negative_prompt').value = settings.video_negative_prompt;
+    el('video_alpha').value = 100 * settings.video_alpha ** (1 / alphaExponent);
+    el('video_smoothing').value = 100 * (1 - settings.video_smoothing / maxSmoothing);
+    for (const knob of videoKnobs) describeVideoSlider(knob, settings[knob.id]);
+    videoInitialized = true;
+  }
+  videoEditor.update(s.video_error || s.video_prompt_error || (s.video_prompt_pending ? 'Preparing prompt…' : 'Applied'));
+
+  if (enabled && s.video_has_frame) {
+    if (!videoImage.hasAttribute('src')) videoImage.src = '/api/video.mjpg';
+    videoImage.hidden = false;
+  } else if (!enabled || s.video_error) {
+    videoImage.removeAttribute('src');
+    videoImage.hidden = true;
+  }
+}
+
 function render(s) {
   el('music-model').textContent = s.music_model ?? 'unavailable';
-  el('video-model').textContent = s.video_model ?? (s.video == null ? 'disabled' : 'loading…');
-  el('video').hidden = s.video == null;
-  el('video-panel').hidden = s.video == null;
-  el('video-transport').hidden = s.video == null;
-  if (s.video != null) {
-    videoPlaying = s.video_settings?.video_playing ?? true;
-    setPlaybackIcon('video-transport', 'video', videoPlaying);
-    el('video-transport').disabled = s.video_settings?.video_playing == null || s.video.startsWith('Video worker exited');
-    if (s.video_size_limit && s.video_size_limit !== videoSizeLimit) {
-      videoSizeLimit = s.video_size_limit;
-      requestedVideoDimensions = s.video_settings.video_dimensions;
-      updateVideoSize();
-    }
-    const videoStatus = el('video-status');
-    const fps = s.video_fps ?? 0;
-    const live = s.video === 'Live' && s.play && videoPlaying && fps > 0;
-    const dimensions = videoImage.naturalWidth
-      ? [videoImage.naturalWidth, videoImage.naturalHeight] : s.video_settings?.video_dimensions;
-    videoStatus.dataset.live = live;
-    videoStatus.textContent = live && dimensions ? `${dimensions.join('x')} @ ${fps}fps`
-      : s.video === 'Live' ? (s.play ? 'Waiting for frames' : 'Paused') : s.video;
-    if (s.video_settings?.video_alpha != null) {
-      videoEditor.update(s.video_prompt_error || (s.video_prompt_pending ? 'Preparing prompt…' : 'Applied'));
-      if (!videoInitialized) {
-        el('video_prompt').value = s.video_settings.video_prompt;
-        el('video_negative_prompt').value = s.video_settings.video_negative_prompt ?? '';
-        el('video_alpha').value = 100 * s.video_settings.video_alpha ** (1 / alphaExponent);
-        el('video_smoothing').value = 100 * (1 - s.video_settings.video_smoothing / maxSmoothing);
-        for (const knob of videoKnobs) describeVideoSlider(knob, s.video_settings[knob.id]);
-        el('video_prompt').closest('.video-controls').hidden = false;
-        videoInitialized = true;
-      }
-    }
-    if ((s.video_has_frame || s.video === 'Live') && !videoImage.hasAttribute('src')) {
-      videoImage.src = '/api/video.mjpg';
-      videoImage.hidden = false;
-    }
-  }
+  renderVideo(s);
   if (!ready) {
     for (const id of ['prompt', 'role']) el(id).value = s.params[id];
     for (const knob of knobs) {
@@ -291,9 +324,10 @@ function render(s) {
       : '';
   el('calibration-status').hidden = !el('calibration-status').textContent;
   renderTiming(s);
-  el('input-device').hidden = fileMode;
-  el('input-device').textContent = s.input_device || 'Default PortAudio input';
-  if (s.output_device) el('output-device').textContent = s.output_device;
+  el('microphone-device').hidden = fileMode;
+  for (const kind of ['input', 'output']) {
+    renderDevice(kind, s.audio_devices, s.selected_devices[`${kind}_device`], !!s.audio_device_error);
+  }
   if (!meterFeedLive) setMeterTargets(s.input_peak, s.peak);
   el('queued-ms').textContent = s.phase === 'Playing'
     ? scheduled ? `${s.queued_ms} ms` : `${s.queued_ms} / ${s.target_ms} ms`
@@ -302,7 +336,7 @@ function render(s) {
   el('underruns').textContent = s.underruns;
   el('host-xruns').textContent = s.host_xruns;
   el('dropped').textContent = s.dropped;
-  showError(s.error);
+  showError(s.error || s.audio_device_error);
 }
 
 function control(change) {
@@ -322,13 +356,22 @@ function control(change) {
   return commands;
 }
 
+function viewportDimensions(size) {
+  const edges = [window.innerWidth, window.innerHeight].map(edge => Math.max(1, edge));
+  const scale = size / Math.max(...edges);
+  return edges.map(edge => Math.max(32, Math.round(edge * scale / 32) * 32));
+}
+
+async function changeOption(id, changes) {
+  pendingOptions.add(id);
+  el(id).disabled = true;
+  await control(changes);
+  pendingOptions.delete(id);
+}
+
 function updateVideoSize() {
-  if (!videoSizeLimit) return;
-  const width = window.innerWidth;
-  const height = window.innerHeight;
-  if (width < 1 || height < 1) return;
-  const scale = videoSizeLimit / Math.max(width, height);
-  const dimensions = [width, height].map(edge => Math.max(32, Math.round(edge * scale / 32) * 32));
+  if (!videoSizeLimit || pendingOptions.has('video-size')) return;
+  const dimensions = viewportDimensions(videoSizeLimit);
   if (dimensions.every((edge, index) => edge === requestedVideoDimensions?.[index])) return;
   requestedVideoDimensions = dimensions;
   control({video_dimensions: dimensions});
@@ -365,7 +408,9 @@ async function poll() {
     el('phase').textContent = 'Disconnected';
     el('phase').dataset.live = false;
     el('transport').disabled = true;
-    el('video-transport').disabled = true;
+    for (const id of ['video-transport', 'video-enabled', 'video-size', 'input-device', 'output-device']) {
+      el(id).disabled = true;
+    }
     el('input-mode').disabled = true;
     el('audio-file').disabled = true;
     el('monitor-input').disabled = true;
@@ -441,6 +486,21 @@ async function uploadAudio(file) {
   }
 }
 
+for (const kind of ['input', 'output']) {
+  const id = `${kind}-device`;
+  el(id).addEventListener('change', event => {
+    const index = event.target.value;
+    changeOption(id, {[`${kind}_device`]: index === '' ? null : Number(index)});
+  });
+}
+el('video-enabled').addEventListener('change', event => {
+  changeOption('video-enabled', {video_enabled: event.target.checked});
+});
+el('video-size').addEventListener('change', async event => {
+  const size = Number(event.target.value);
+  await changeOption('video-size', {video_size: size, video_dimensions: viewportDimensions(size)});
+  updateVideoSize();
+});
 el('input-mode').addEventListener('change', event => {
   control({input_mode: event.target.value});
 });
