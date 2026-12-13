@@ -5,10 +5,8 @@ import asyncio
 import base64
 from collections import deque
 from contextlib import suppress
-from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
-from importlib.util import find_spec
 from itertools import count
 import json
 from math import ceil
@@ -16,15 +14,18 @@ import os
 from pathlib import Path
 from secrets import token_bytes
 import select
+import subprocess
+import sys
 from tempfile import TemporaryFile
 from threading import Event, Lock, Thread
-from time import monotonic, sleep
+from time import monotonic
 import traceback
 from urllib.parse import unquote
 import webbrowser
 
 from .live_video_feed import VIDEO_CONTROLS, VIDEO_LIMITS, start_video
-from .model_paths import DEFAULT_CHECKPOINT
+from .model_paths import DEFAULT_CHECKPOINT, checkpoint_ready
+from .omni import MRT3_REPO, omni_backend
 from .pcm_steering import HOP as FRAME_SAMPLES, PCMFeatures, RATE
 
 WEB = files("magentaviz.web")
@@ -35,7 +36,6 @@ LIVE_BUDGET_MS = (CONTENT_LEAD_FRAMES - 1) * CHUNK_MS
 DEFAULT_HARDWARE_LATENCY_MS = 120
 LATENCY_HISTORY_SECONDS = 20
 MAX_IN_FLIGHT = 4
-STARTUP_TIMEOUT = 60
 SETTINGS_ACK_TIMEOUT_SECONDS = 5
 FORMAT = {"type": "audio/pcm", "rate": RATE, "channels": 2}
 ROLES = ("", "bass", "drums", "other", "bass+drums", "bass+other",
@@ -118,42 +118,6 @@ def session_update(settings, initial=False):
             "audio": {"input": {"format": FORMAT}, "output": {"format": FORMAT}},
         }
     return {"type": "session.update", "session": settings}
-
-
-def wait_for_backend(port):
-    print(f"Waiting for MRT3 realtime readiness on port {port}…", flush=True)
-    start = monotonic()
-    last_report = start
-    while True:
-        connection = HTTPConnection("127.0.0.1", port, timeout=2)
-        try:
-            connection.request("GET", "/v1/realtime/capabilities")
-            with connection.getresponse() as response:
-                if response.status == 200:
-                    try:
-                        capabilities = json.load(response)
-                    except (ValueError, UnicodeError):
-                        raise RuntimeError(f"Invalid realtime capabilities on port {port}.") from None
-                    sampling = capabilities.get("sampling_parameters") if isinstance(capabilities, dict) else None
-                    if not isinstance(sampling, list) or "magenta_rt3" not in sampling:
-                        raise RuntimeError(f"The server on port {port} does not expose MRT3 realtime.")
-                    print(f"MRT3 ready after {monotonic() - start:.1f} s.", flush=True)
-                    return capabilities.get("model")
-                if response.status != 503:
-                    raise RuntimeError(f"MRT3 realtime readiness returned HTTP {response.status} on port {port}.")
-        except (OSError, HTTPException):
-            pass
-        finally:
-            connection.close()
-
-        now = monotonic()
-        if now - start >= STARTUP_TIMEOUT:
-            raise RuntimeError(f"MRT3 did not become ready on port {port} within {STARTUP_TIMEOUT} s. "
-                               "Start the SGLang Omni realtime server and check its logs.")
-        if now - last_report >= 15:
-            print(f"Still waiting for MRT3 ({now - start:.0f} s elapsed)…", flush=True)
-            last_report = now
-        sleep(0.5)
 
 
 class TimedPlayback:
@@ -854,8 +818,10 @@ def main():
     parser.add_argument("--list-devices", action="store_true", help="List PortAudio devices and exit.")
     parser.add_argument("--input-device", help="PortAudio capture device index or name.")
     parser.add_argument("--output-device", "--device", help="PortAudio playback device index or name.")
-    parser.add_argument("--server-port", type=int, metavar="PORT", default=8000,
-                        help="Loopback port of the SGLang Omni realtime server (default 8000).")
+    parser.add_argument("--server-port", type=int, metavar="PORT",
+                        help="Attach to an existing SGLang Omni realtime server on this loopback port.")
+    parser.add_argument("--model-path", default=MRT3_REPO,
+                        help="Hugging Face model ID or local MRT3 weights for the managed server.")
     parser.add_argument("--buffer-chunks", type=int, choices=range(1, 9), default=2,
                         metavar="1–8", help="Number of 40 ms chunks queued ahead (default 2).")
     parser.add_argument("--prompt", default=DEFAULTS["prompt"], help="Initial style prompt.")
@@ -874,7 +840,7 @@ def main():
                         default="bioluminescent neon jellyfish glowing electric cyan magenta crisp macro photography",
                         help="Visual prompt for Klein.")
     args = parser.parse_args()
-    if not 0 <= args.port <= 65535 or not 1 <= args.server_port <= 65535:
+    if not 0 <= args.port <= 65535 or (args.server_port is not None and not 1 <= args.server_port <= 65535):
         parser.error("Ports must be within the TCP port range.")
     if args.video_delay_ms is None:
         args.video_delay_ms = args.buffer_chunks * CHUNK_MS
@@ -896,14 +862,15 @@ def main():
         return
 
     try:
-        if args.video and any(find_spec(name) is None for name in ("torch", "diffusers", "torchao")):
-            raise RuntimeError("Install Magentaviz with the video extra, or use --no-video.")
-        if args.video and not (args.checkpoint / "config.json").is_file():
-            raise RuntimeError(f"Klein checkpoint missing at {args.checkpoint}. Run magentaviz-prepare "
-                               "with the same --checkpoint path, or use --no-video.")
-        music_model = wait_for_backend(args.server_port)
-        with start_video(args) as video:
-            serve_panel(args, args.server_port, video, music_model)
+        if args.video and not checkpoint_ready(args.checkpoint):
+            result = subprocess.run([
+                sys.executable, "-m", "magentaviz.prepare_int8", "--checkpoint", str(args.checkpoint),
+            ])
+            if result.returncode:
+                raise RuntimeError("Klein checkpoint preparation failed. Check its output above.")
+        with omni_backend(args.server_port, args.model_path) as (port, music_model):
+            with start_video(args) as video:
+                serve_panel(args, port, video, music_model)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except (OSError, RuntimeError) as exc:

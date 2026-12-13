@@ -8,68 +8,27 @@ Magentaviz is a local jam session with fullscreen, audio-reactive visuals. Magen
 
 ## Install and run
 
-Use Linux x86-64, Python 3.12, [uv](https://docs.astral.sh/uv/getting-started/installation/), and an NVIDIA GPU with a CUDA-compatible driver. The combined setup has been run on a 24 GB RTX 4090. Leave room for both models on the GPU, and allow several tens of GB on disk for weights and caches. On Ubuntu or Debian, install the system audio library and build tools.
+On Linux x86-64, use Python 3.12, Git, PortAudio, a C/C++ compiler, and an NVIDIA driver with CUDA 13 support. On Ubuntu or Debian, the system packages are `git`, `build-essential`, and `libportaudio2`. Install the Python 3.12 venv package if your distribution provides it separately.
 
 ```bash
-sudo apt install git build-essential libportaudio2
-git clone https://github.com/wrongbad/magentaviz.git
-cd magentaviz
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install git+https://github.com/wrongbad/magentaviz.git
+magentaviz
 ```
 
-On Fedora, the corresponding packages are `git`, `gcc`, `gcc-c++`, and `portaudio`.
+First launch downloads [MRT3](https://huggingface.co/google/magenta-realtime-3), [FLUX.2 klein](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B), and [TAEF2](https://huggingface.co/madebyollin/taef2). It prepares the Klein INT8 weights on the CPU, starts stock SGLang Omni, and opens the browser when Omni is ready. Allow several tens of GB for packages and model caches. The prepared checkpoint lives under `~/.cache/magentaviz` or `$XDG_CACHE_HOME/magentaviz` and is reused on later runs.
 
-### 1. Start SGLang Omni
-
-Use a separate environment for stock SGLang Omni. The checkout below pins the upstream revision that introduced MRT3, `40a54fe`. For CUDA and UCX prerequisites, see the [SGLang Omni installation guide](https://sgl-project.github.io/sglang-omni/get_started/installation.html). The [MRT3 cookbook](https://sgl-project.github.io/sglang-omni/cookbook/magenta_rt3.html) covers realtime launch and model downloads.
+Click **music** in the browser to start a jam. Use the menu button to open the drawer and **video** to pause or resume visuals. Ctrl+C shuts down the app and the server it started.
 
 ```bash
-git init .sglang-omni
-git -C .sglang-omni fetch --depth=1 https://github.com/sgl-project/sglang-omni.git 40a54feccf950cb72589efbd69e4e1cb33a93d41
-git -C .sglang-omni checkout --detach FETCH_HEAD
-uv venv --python 3.12 .venv-omni
-uv pip install --python .venv-omni/bin/python --prerelease=allow -e ./.sglang-omni
-
-.venv-omni/bin/python -m sglang_omni.cli serve \
-  --model-path google/magenta-realtime-3 \
-  --variant session --enable-realtime \
-  --host 127.0.0.1 --port 8000 --max_sessions 1
+magentaviz --list-devices
+magentaviz --input-device 6 --output-device 7
+magentaviz --video-size 256
+magentaviz --no-video
 ```
 
-Keep this terminal open and wait for the server to report that it is ready. Omni downloads the [MRT3 checkpoint and resources](https://huggingface.co/google/magenta-realtime-3) on first launch. To use weights you already have, pass their local directory to `--model-path`.
-
-### 2. Install Magentaviz and prepare FLUX
-
-In a second terminal, return to the Magentaviz checkout. The video extra installs the renderer's PyTorch, TorchAO, and Diffusers stack in its own environment.
-
-```bash
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python '.[video]'
-.venv/bin/magentaviz-prepare
-```
-
-`magentaviz-prepare` downloads the [FLUX.2 klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) transformer and quantizes it on the CPU. It saves the INT8 checkpoint under `~/.cache/magentaviz/flux2-klein-4b-int8`, using `$XDG_CACHE_HOME` when set. This is a one-time step. Use the same `--checkpoint PATH` for preparation and launch to choose another location or reuse existing INT8 weights. On first video launch, the worker also downloads the FLUX text encoder, the stock VAE for latent normalization, and [TAEF2](https://huggingface.co/madebyollin/taef2) for live decoding. Downloads use the Hugging Face cache.
-
-### 3. Open the app
-
-```bash
-.venv/bin/magentaviz
-```
-
-The app opens a browser on a loopback address. Click **music** in the toolbar to start a jam. Use **video** to pause or resume visuals and the menu button to open the drawer. Ctrl+C stops Magentaviz. Stop Omni separately in its terminal.
-
-```bash
-# Explicit panel and Omni ports
-.venv/bin/magentaviz --no-browser --port 8765 --server-port 8000
-
-# Choose a specific PortAudio device
-.venv/bin/magentaviz --list-devices
-.venv/bin/magentaviz --input-device 6 --output-device 7
-
-# Reduce the longest video render edge
-.venv/bin/magentaviz --video-size 256
-```
-
-For audio-only use, install with `uv pip install --python .venv/bin/python .` and run `.venv/bin/magentaviz --no-video`. This still uses the Omni server and skips FLUX preparation.
+To reuse local weights, pass `--model-path PATH` for MRT3 and `--checkpoint PATH` for a prepared FLUX transformer. Use `magentaviz-prepare --checkpoint PATH` to prepare FLUX separately. Upgrading from 0.1 prepares a fresh FLUX checkpoint for the shared dependency stack.
 
 ## Controls
 
@@ -84,9 +43,20 @@ Magentaviz reads the 40 ms PCM frames from Omni's realtime WebSocket. It keeps 6
 
 The audio feature extractor is in [`pcm_steering.py`](src/magentaviz/pcm_steering.py), the recurrent renderer in [`live_video.py`](src/magentaviz/live_video.py), and the browser controls in [`web/`](src/magentaviz/web/).
 
+## Use an existing Omni server
+
+Magentaviz installs stock SGLang Omni alongside the renderer in the same Python environment. If you manage Omni separately, start its MRT3 realtime server and attach Magentaviz to its loopback port. The [upstream MRT3 cookbook](https://sgl-project.github.io/sglang-omni/cookbook/magenta_rt3.html) covers installation and deployments.
+
+```bash
+python -m sglang_omni.cli serve --model-path google/magenta-realtime-3 \
+  --variant session --enable-realtime --host 127.0.0.1 --port 8000 --max_sessions 1
+# In another terminal with Magentaviz installed
+magentaviz --server-port 8000
+```
+
 ## Troubleshooting
 
-- **Omni is unavailable.** Check that the server is running with `--variant session --enable-realtime` and that `--server-port` matches. The endpoint `http://127.0.0.1:8000/v1/realtime/capabilities` should list `magenta_rt3` among its sampling parameters.
+- **Omni fails to start.** Check the server output in the terminal. For a separately managed server, confirm it uses `--variant session --enable-realtime` and that `--server-port` matches.
 - **Video is waiting for audio.** Start music, then play an input signal or select a file. The first FLUX launch may take longer while the kernels compile.
 - **CUDA out of memory.** Check GPU usage and whether another copy of Omni or the renderer is still running. Try `--video-size 256` to reduce activation memory or `--no-video` to run only the accompaniment.
 - **Audio does not start.** Check `--list-devices`, try explicit device indices, and confirm the chosen hardware or desktop sound server can open a 48 kHz stream.
@@ -94,8 +64,8 @@ The audio feature extractor is in [`pcm_steering.py`](src/magentaviz/pcm_steerin
 ## Development
 
 ```bash
-uv pip install --python .venv/bin/python -e .
-.venv/bin/python -m unittest discover -s tests
+pip install -e .
+python -m unittest discover -s tests
 ```
 
 TAEF2 is by [Ollin Boer Bohan](https://github.com/madebyollin/taesd). See [its MIT notice](LICENSES/taesd.txt).

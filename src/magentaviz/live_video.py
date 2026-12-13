@@ -57,7 +57,7 @@ class Renderer:
         with torch.inference_mode(False):
             self.model = Flux2Transformer2DModel.from_pretrained(
                 checkpoint, torch_dtype=DTYPE, device_map={"": DEVICE},
-                use_safetensors=True, local_files_only=True,
+                use_safetensors=False, local_files_only=True,
             ).eval()
         recommended_inductor_config_setter()
         self.model.compile_repeated_blocks()

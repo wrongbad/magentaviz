@@ -4,27 +4,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magentaviz"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local Magenta RealTime 3 accompaniment with audio-reactive FLUX visuals"
 readme = "README.md"
 license-files = ["LICENSES/*.txt"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "numpy>=2,<3",
-    "sounddevice>=0.5,<1",
-    "websockets>=15,<17",
-]
-
-[project.optional-dependencies]
-video = [
     "accelerate>=1,<2",
-    "diffusers==0.43.0",
-    "huggingface-hub>=2.7,<3",
-    "pillow>=13,<14",
+    "diffusers==0.37.0",
+    "huggingface-hub>=1.33,<2",
+    "numpy>=2,<3",
+    "pillow>=12,<13",
     "safetensors>=0.8,<1",
-    "torch==2.15.0",
+    # The PyPI 0.2.0 wheel predates MRT3. Use the upstream commit that added it.
+    "sglang-omni @ https://github.com/sgl-project/sglang-omni/archive/40a54feccf950cb72589efbd69e4e1cb33a93d41.tar.gz",
+    "sounddevice>=0.5,<1",
+    "torch==2.14.1",
     "torchao==0.18.0",
-    "transformers==5.27.1",
+    "transformers==5.19.0",
+    "websockets>=15,<17",
 ]
 
 [project.scripts]
