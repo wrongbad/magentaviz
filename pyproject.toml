@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "magentaviz"
+version = "0.1.0"
+description = "Local Magenta RealTime 3 accompaniment with audio-reactive FLUX visuals"
+readme = "README.md"
+license-files = ["LICENSES/*.txt"]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2,<3",
+    "sounddevice>=0.5,<1",
+    "websockets>=15,<17",
+]
+
+[project.optional-dependencies]
+video = [
+    "accelerate>=1,<2",
+    "diffusers==0.43.0",
+    "huggingface-hub>=2.7,<3",
+    "pillow>=13,<14",
+    "safetensors>=0.8,<1",
+    "torch==2.15.0",
+    "torchao==0.18.0",
+    "transformers==5.27.1",
+]
+
+[project.scripts]
+magentaviz = "magentaviz.cli:main"
+magentaviz-prepare = "magentaviz.prepare_int8:main"
+
+[project.urls]
+Repository = "https://github.com/wrongbad/magentaviz"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"magentaviz.web" = ["*.html", "*.css", "*.js"]
