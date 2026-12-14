@@ -1,4 +1,7 @@
+import {BrowserAudio} from './browser_audio.js';
+
 const el = id => document.getElementById(id);
+const browserAudio = new BrowserAudio();
 const knobs = document.querySelectorAll('.audio-column input[type="range"]');
 const videoKnobs = document.querySelectorAll('.video input[type="range"]');
 const videoImage = el('video-frame');
@@ -138,11 +141,14 @@ new ResizeObserver(drawLatencyChart).observe(latencyChart);
 
 function renderTiming(s) {
   const fileMode = s.params.input_mode === 'file';
+  const browserOutput = s.selected_devices.output_device === 'browser';
   const turnaround = s.frame_turnaround_p95_ms;
   const deadline = s.reply_deadline_ms;
   const headroom = deadline == null || turnaround == null ? null : deadline - turnaround;
+  const latencyLabel = browserOutput ? 'browser round trip' : 'hardware latency';
   el('hardware-label').textContent = s.hardware_latency_calibrated
-    ? 'Calibrated hardware latency' : 'Hardware latency estimate';
+    ? `Calibrated ${latencyLabel}` : `${latencyLabel} estimate`;
+  el('latency-io-label').textContent = browserOutput ? 'Browser estimate' : 'Hardware estimate';
   el('applied-io').textContent = ms(s.hardware_latency_ms ?? s.roundtrip_ms ?? 120);
   el('latency-series-label').textContent = fileMode ? 'Frame round trip' : 'Estimated total round trip';
   el('latency-budget-label').textContent = `${s.timing_budget_ms ?? 200} ms model budget`;
@@ -223,7 +229,7 @@ function renderDevice(kind, devices, selected, disabled) {
   const signature = JSON.stringify(choices);
   if (select.dataset.choices !== signature) {
     select.replaceChildren(new Option('System default', ''), ...choices.map(device =>
-      new Option(`${device.name} (${device.host})`, device.id)));
+      new Option(device.host ? `${device.name} (${device.host})` : device.name, device.id)));
     select.dataset.choices = signature;
   }
   if (!pendingOptions.has(select.id)) {
@@ -312,10 +318,26 @@ function render(s) {
   el('phase').textContent = musicLive ? `${(s.sample_rate_hz ?? 48000) / 1000} kHz`
     : musicPaused ? 'Paused' : s.phase;
   el('phase').dataset.live = musicLive;
-  setPlaybackIcon('transport', 'music', playing);
+  const browserOutput = s.selected_devices.output_device === 'browser';
+  const browserBuffer = el('browser-buffer');
+  el('browser-buffer-control').hidden = !browserOutput;
+  if (!browserBuffer.options.length) {
+    browserBuffer.replaceChildren(...s.browser_buffer_options_ms.map(ms => new Option(`${ms} ms`, ms)));
+  }
+  if (!pendingOptions.has(browserBuffer.id)) browserBuffer.value = s.browser_buffer_ms;
+  browserBuffer.disabled = s.calibrating || pendingOptions.has(browserBuffer.id);
+  browserAudio.setBuffer(s.browser_buffer_ms);
+  browserAudio.setEnabled(browserOutput);
+  setPlaybackIcon('transport', 'music', playing && !browserAudio.needsGesture);
+  if (playing && browserAudio.needsGesture) {
+    el('phase').textContent = 'Click music to enable browser audio';
+    el('phase').dataset.live = false;
+  }
   el('transport').disabled = false;
   el('calibrate').disabled = !s.can_calibrate;
-  el('calibration-help').textContent = 'Route output back to the microphone input. Playback restarts after calibration.';
+  el('calibration-help').textContent = browserOutput
+    ? 'Play the tab through speakers the selected mic can hear, or use a loopback cable.'
+    : 'Route output back to the microphone input. Playback restarts after calibration.';
   const scheduled = s.roundtrip_ms != null;
   el('calibration-status').textContent = s.calibrating
     ? s.phase === 'Measuring round trip' ? 'Listening for test clicks…' : 'Preparing calibration…'
@@ -326,7 +348,8 @@ function render(s) {
   renderTiming(s);
   el('microphone-device').hidden = fileMode;
   for (const kind of ['input', 'output']) {
-    renderDevice(kind, s.audio_devices, s.selected_devices[`${kind}_device`], !!s.audio_device_error);
+    renderDevice(kind, s.audio_devices, s.selected_devices[`${kind}_device`],
+      kind === 'input' && !!s.audio_device_error);
   }
   if (!meterFeedLive) setMeterTargets(s.input_peak, s.peak);
   el('queued-ms').textContent = s.phase === 'Playing'
@@ -336,7 +359,7 @@ function render(s) {
   el('underruns').textContent = s.underruns;
   el('host-xruns').textContent = s.host_xruns;
   el('dropped').textContent = s.dropped;
-  showError(s.error || s.audio_device_error);
+  showError(s.error || (browserOutput && fileMode ? '' : s.audio_device_error));
 }
 
 function control(change) {
@@ -408,7 +431,7 @@ async function poll() {
     el('phase').textContent = 'Disconnected';
     el('phase').dataset.live = false;
     el('transport').disabled = true;
-    for (const id of ['video-transport', 'video-enabled', 'video-size', 'input-device', 'output-device']) {
+    for (const id of ['video-transport', 'video-enabled', 'video-size', 'input-device', 'output-device', 'browser-buffer']) {
       el(id).disabled = true;
     }
     el('input-mode').disabled = true;
@@ -488,11 +511,22 @@ async function uploadAudio(file) {
 
 for (const kind of ['input', 'output']) {
   const id = `${kind}-device`;
-  el(id).addEventListener('change', event => {
+  el(id).addEventListener('change', async event => {
     const index = event.target.value;
-    changeOption(id, {[`${kind}_device`]: index === '' ? null : Number(index)});
+    if (index === 'browser') {
+      try {
+        await browserAudio.unlock();
+      } catch (error) {
+        showError(error.message);
+      }
+    }
+    const device = index === 'browser' ? index : index === '' ? null : Number(index);
+    changeOption(id, {[`${kind}_device`]: device});
   });
 }
+el('browser-buffer').addEventListener('change', event => {
+  changeOption('browser-buffer', {browser_buffer_ms: Number(event.target.value)});
+});
 el('video-enabled').addEventListener('change', event => {
   changeOption('video-enabled', {video_enabled: event.target.checked});
 });
@@ -512,9 +546,21 @@ el('audio-file').addEventListener('change', event => {
   event.target.value = '';
   if (file && !uploadingAudio) uploadAudio(file);
 });
-el('transport').addEventListener('click', () => {
+el('transport').addEventListener('click', async () => {
   el('transport').disabled = true;
-  control({play: !playing});
+  const enableAudio = browserAudio.needsGesture;
+  const play = !playing || enableAudio;
+  if (enableAudio) {
+    try {
+      await browserAudio.unlock();
+    } catch (error) {
+      showError(error.message);
+      el('transport').disabled = false;
+      return;
+    }
+  }
+  if (!(await control({play}))) el('transport').disabled = false;
+  if (!play) browserAudio.clear();
 });
 videoImage.addEventListener('error', () => {
   videoImage.removeAttribute('src');
@@ -546,9 +592,16 @@ for (const knob of videoKnobs) {
     }, 100);
   });
 }
-el('calibrate').addEventListener('click', () => {
+el('calibrate').addEventListener('click', async () => {
   el('calibrate').disabled = true;
-  control({calibrate: true});
+  try {
+    if (browserAudio.needsGesture) await browserAudio.unlock();
+  } catch (error) {
+    showError(error.message);
+    el('calibrate').disabled = false;
+    return;
+  }
+  if (!(await control({calibrate: true}))) el('calibrate').disabled = false;
 });
 el('prompt').addEventListener('input', event => musicEditor.stage('prompt', event.target.value));
 el('role').addEventListener('change', event => musicEditor.stage('role', event.target.value));

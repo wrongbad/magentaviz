@@ -4,7 +4,7 @@ import argparse
 import asyncio
 import base64
 from collections import deque
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from itertools import count
@@ -15,7 +15,7 @@ from pathlib import Path
 from secrets import token_bytes
 import select
 from tempfile import TemporaryFile
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import monotonic
 import traceback
 from urllib.parse import unquote
@@ -30,6 +30,10 @@ from .preferences import Preferences
 
 WEB = files("magentaviz.web")
 PCM_FRAME_BYTES = FRAME_SAMPLES * 4
+DEVICE_CAPTURE_BUFFER_SAMPLES = FRAME_SAMPLES // 2
+BROWSER_OUTPUT = "browser"
+BROWSER_BUFFER_OPTIONS_MS = (10, 20, 40, 60)
+DEFAULT_BROWSER_BUFFER_MS = 60
 CHUNK_MS = 40
 CONTENT_LEAD_FRAMES = 6
 LIVE_BUDGET_MS = (CONTENT_LEAD_FRAMES - 1) * CHUNK_MS
@@ -72,7 +76,10 @@ def validate(value):
         elif key in ("play", "monitor_input", "video_playing", "video_enabled"):
             valid = type(val) is bool
         elif key in ("input_device", "output_device"):
-            valid = val is None or (type(val) is int and val >= 0)
+            valid = (val is None or (type(val) is int and val >= 0)
+                     or (key == "output_device" and val == BROWSER_OUTPUT))
+        elif key == "browser_buffer_ms":
+            valid = type(val) is int and val in BROWSER_BUFFER_OPTIONS_MS
         elif key == "video_size":
             valid = type(val) is int and val in VIDEO_SIZES
         elif key == "input_mode":
@@ -166,7 +173,13 @@ class Player:
         self.music_server = music_server
         self.video = video
         self.preferences = preferences
+        saved_buffer = preferences.values.get("browser_buffer_ms")
+        self.browser_buffer_ms = (saved_buffer if type(saved_buffer) is int and saved_buffer in BROWSER_BUFFER_OPTIONS_MS
+                                  else DEFAULT_BROWSER_BUFFER_MS)
         self.audio_devices, self.audio_device_error = scan_devices()
+        self.audio_devices = [*self.audio_devices, {
+            "id": BROWSER_OUTPUT, "name": "browser", "host": "", "input": False, "output": True,
+        }]
         self.devices = {
             f"{kind}_device": self.initial_device(kind)
             for kind in ("input", "output")
@@ -194,6 +207,18 @@ class Player:
         self.changed = Event()
         self.quit = Event()
         self.stop = Event()
+        self.browser_audio = Condition()
+        self.browser_blocks = deque(maxlen=6)
+        self.browser_sequence = 0
+
+    def publish_browser_audio(self, samples):
+        import numpy as np
+
+        block = np.rint(samples * 32768).clip(-32768, 32767).astype("<i2").tobytes()
+        with self.browser_audio:
+            self.browser_blocks.append(block)
+            self.browser_sequence += 1
+            self.browser_audio.notify_all()
 
     def initial_device(self, kind):
         key = f"{kind}_device"
@@ -219,7 +244,10 @@ class Player:
     def hardware_latency_samples(self):
         if self.roundtrip_samples is not None:
             return self.roundtrip_samples
-        return RATE * DEFAULT_HARDWARE_LATENCY_MS // 1000
+        latency_ms = DEFAULT_HARDWARE_LATENCY_MS
+        if self.devices["output_device"] == BROWSER_OUTPUT:
+            latency_ms += self.browser_buffer_ms - DEFAULT_BROWSER_BUFFER_MS
+        return RATE * latency_ms // 1000
 
     def update(self, changes):
         with self.lock:
@@ -229,13 +257,21 @@ class Player:
                 changes.setdefault("monitor_input", input_mode == "file")
             device_preferences = self.device_preferences(changes)
             devices_changed = any(self.devices[key] != changes[key] for key in device_preferences)
+            buffer_ms = changes.pop("browser_buffer_ms", self.browser_buffer_ms)
+            buffer_changed = buffer_ms != self.browser_buffer_ms
+            preferences = dict(device_preferences)
+            if buffer_changed:
+                preferences["browser_buffer_ms"] = buffer_ms
+            if preferences:
+                self.preferences.save(preferences)
+                self.browser_buffer_ms = buffer_ms
             if device_preferences:
-                self.preferences.save(device_preferences)
                 self.devices = {**self.devices, **{key: changes.pop(key) for key in device_preferences}}
+            browser_timing_changed = buffer_changed and self.devices["output_device"] == BROWSER_OUTPUT
             video_keys = changes.keys() & VIDEO_OPTIONS
             if video_keys:
                 self.video.update({key: changes.pop(key) for key in video_keys})
-                if not changes and not devices_changed:
+                if not changes and not devices_changed and not browser_timing_changed:
                     return
             if changes.pop("calibrate", False):
                 if not self.calibrating:
@@ -249,9 +285,9 @@ class Player:
                 if requested:
                     self.error = ""
                 self.play = requested
-            if devices_changed:
+            if devices_changed or browser_timing_changed:
                 self.roundtrip_samples = self.spread_samples = None
-            if source_changed or devices_changed:
+            if source_changed or devices_changed or browser_timing_changed:
                 self.latency_history.clear()
                 self.error = ""
                 if not self.calibrating:
@@ -320,6 +356,8 @@ class Player:
                 **self.video.status(),
                 "audio_devices": self.audio_devices, "audio_device_error": self.audio_device_error,
                 "selected_devices": self.devices,
+                "browser_buffer_ms": self.browser_buffer_ms,
+                "browser_buffer_options_ms": BROWSER_BUFFER_OPTIONS_MS,
                 "model_settings_pending": pending and not timed_out,
                 "model_settings_error": "No confirmation from Magenta" if timed_out else "",
                 "error": self.error, "input_device": self.input_device,
@@ -332,7 +370,7 @@ class Player:
                 "late_frames": self.late_frames,
                 "dropped": self.capture_drops + self.playback_drops,
                 "calibrating": self.calibrating,
-                "can_calibrate": not self.calibrating,
+                "can_calibrate": not self.calibrating and not self.audio_device_error,
                 "roundtrip_ms": roundtrip_ms,
                 "hardware_latency_ms": hardware_latency_ms,
                 "hardware_latency_calibrated": self.roundtrip_samples is not None,
@@ -398,11 +436,18 @@ class Player:
                         self.calibrating = False
                     self.active = False
 
-    def audio_stream_settings(self, file_mode=False):
+    def audio_stream_settings(self, selected, file_mode=False):
         import sounddevice as sd
 
-        selected = self.devices
         devices = selected["input_device"], selected["output_device"]
+        if devices[1] == BROWSER_OUTPUT:
+            source = sd.query_devices(devices[0], "input")
+            self.input_device = source["name"]
+            return {
+                "device": devices[0], "samplerate": RATE, "blocksize": FRAME_SAMPLES,
+                "channels": min(2, source["max_input_channels"]),
+                "dtype": "float32", "latency": "low",
+            }
         sink = sd.query_devices(devices[1], "output")
         self.output_device = sink["name"]
         output_channels = min(2, sink["max_output_channels"])
@@ -414,7 +459,9 @@ class Player:
             self.input_device = source["name"]
             device, channels = devices, (min(2, source["max_input_channels"]), output_channels)
         return {
-            "device": device, "samplerate": RATE, "blocksize": FRAME_SAMPLES,
+            # Some ALSA duplex devices open with automatic sizing but never deliver a callback.
+            "device": device, "samplerate": RATE,
+            "blocksize": FRAME_SAMPLES if file_mode else DEVICE_CAPTURE_BUFFER_SAMPLES,
             "channels": channels,
             "dtype": "float32", "latency": "low",
         }
@@ -425,20 +472,25 @@ class Player:
 
         if self.quit.is_set():
             return
-        selected = self.devices
-        audio = self.audio_stream_settings()
+        with self.lock:
+            selected = self.devices
+            buffer_ms = self.browser_buffer_ms
+        browser_output = selected["output_device"] == BROWSER_OUTPUT
+        audio = self.audio_stream_settings(selected)
+        open_stream = sd.InputStream if browser_output else sd.Stream
+        input_channels = audio["channels"] if browser_output else audio["channels"][0]
         result = measure_round_trip(
-            lambda callback: sd.Stream(**audio, callback=callback),
-            self.quit, RATE, FRAME_SAMPLES, audio["channels"][0],
+            lambda callback: open_stream(**audio, callback=callback),
+            self.quit, RATE, FRAME_SAMPLES, input_channels,
+            browser_output=self.publish_browser_audio if browser_output else None,
         )
         if result is not None:
             with self.lock:
-                if selected is self.devices:
+                if selected is self.devices and (not browser_output or buffer_ms == self.browser_buffer_ms):
                     self.roundtrip_samples, self.spread_samples, _ = result
 
     async def stream(self, audio_file=None):
         import numpy as np
-        import sounddevice as sd
         from websockets.asyncio.client import connect
         from websockets.exceptions import ConnectionClosed
 
@@ -489,11 +541,25 @@ class Player:
             self.applied_model_settings = settings
 
             file_mode = audio_file is not None
+            with self.lock:
+                if self.stop.is_set():
+                    raise asyncio.CancelledError
+                devices = self.devices
+                browser_buffer_ms = self.browser_buffer_ms
+                roundtrip = None if file_mode else self.hardware_latency_samples()
+            browser_output = devices["output_device"] == BROWSER_OUTPUT
             if file_mode:
                 audio_file.seek(0)
             video_delay = CONTENT_LEAD_FRAMES * CHUNK_MS / 1000 if file_mode else 0
-            audio = self.audio_stream_settings(file_mode)
-            output_channels = audio["channels"] if file_mode else audio["channels"][1]
+            if browser_output:
+                video_delay += browser_buffer_ms / 1000
+            audio = (None if browser_output and file_mode
+                     else self.audio_stream_settings(devices, file_mode))
+            if browser_output:
+                self.output_device = BROWSER_OUTPUT
+                if file_mode:
+                    self.input_device = None
+            output_channels = 2 if browser_output else (audio["channels"] if file_mode else audio["channels"][1])
             monitor_buffer = np.empty((FRAME_SAMPLES, output_channels), dtype=np.float32)
             silence = np.zeros_like(monitor_buffer)
             # File response j anticipates input j + CONTENT_LEAD_FRAMES.
@@ -508,12 +574,15 @@ class Player:
             available = asyncio.Event()
             playback_finished = asyncio.Event()
             capture = deque(maxlen=1 if file_mode else 3)
+            if not file_mode:
+                input_channels = audio["channels"] if browser_output else audio["channels"][0]
+                capture_buffer = np.empty((FRAME_SAMPLES, input_channels), dtype=np.float32)
+            capture_filled = 0
             file_ending = file_drained = False
             primed = False
             sent = received = 0
             inputs = deque()
             sample_position = 0
-            roundtrip = None if file_mode else self.hardware_latency_samples()
             hardware_ms = (roundtrip or 0) * 1000 / RATE
             self.frames = deque(maxlen=self.args.buffer_chunks + 2 if roundtrip is None else None)
             scheduled = TimedPlayback(self.frames) if roundtrip is not None else None
@@ -521,17 +590,38 @@ class Player:
             queue_limit = (CONTENT_LEAD_FRAMES + 2 if scheduled else self.args.buffer_chunks + 2)
 
             def mix_input(outdata, source, gain_db=0):
-                scratch = monitor_buffer[:len(outdata)]
-                if output_channels == 1 and source.shape[1] == 2:
-                    np.mean(source, axis=1, out=scratch[:, 0])
-                else:
-                    scratch[:] = source
-                if gain_db:
-                    scratch *= 10 ** (gain_db / 20)
-                    np.clip(scratch, -1, 1, out=scratch)
-                outdata += scratch
+                gain = 10 ** (gain_db / 20)
+                for offset in range(0, len(outdata), FRAME_SAMPLES):
+                    chunk = source[offset:offset + FRAME_SAMPLES]
+                    scratch = monitor_buffer[:len(chunk)]
+                    if output_channels == 1 and source.shape[1] == 2:
+                        np.mean(chunk, axis=1, out=scratch[:, 0])
+                    else:
+                        scratch[:] = chunk
+                    if gain_db:
+                        scratch *= gain
+                        np.clip(scratch, -1, 1, out=scratch)
+                    outdata[offset:offset + len(chunk)] += scratch
                 np.clip(outdata, -1, 1, out=outdata)
                 return float(np.max(np.abs(outdata)))
+
+            def capture_mic(indata, position, captured_at):
+                nonlocal capture_buffer, capture_filled
+                offset = 0
+                while offset < len(indata):
+                    count = min(FRAME_SAMPLES - capture_filled, len(indata) - offset)
+                    capture_buffer[capture_filled:capture_filled + count] = indata[offset:offset + count]
+                    capture_filled += count
+                    offset += count
+                    if capture_filled == FRAME_SAMPLES:
+                        end_position = position + offset
+                        end_time = captured_at - (len(indata) - offset) / RATE
+                        if len(capture) == capture.maxlen:
+                            self.capture_drops += 1
+                        capture.append((end_position - FRAME_SAMPLES, end_time, capture_buffer))
+                        capture_buffer = np.empty_like(capture_buffer)
+                        capture_filled = 0
+                        loop.call_soon_threadsafe(available.set)
 
             def audio_callback(indata, outdata, count, status):
                 nonlocal primed, sample_position
@@ -543,11 +633,12 @@ class Player:
                 position = sample_position
                 sample_position += count
                 if not file_ending:
-                    if not file_mode and len(capture) == capture.maxlen:
-                        self.capture_drops += 1
-                    block = None if file_mode else indata.copy()
-                    capture.append((position, monotonic(), block))
-                    loop.call_soon_threadsafe(available.set)
+                    captured_at = monotonic()
+                    if file_mode:
+                        capture.append((position, captured_at, None))
+                        loop.call_soon_threadsafe(available.set)
+                    else:
+                        capture_mic(indata, position, captured_at)
                 params = self.params
                 if scheduled:
                     self.peak = scheduled.render(outdata, position, params["volume"])
@@ -595,13 +686,26 @@ class Player:
             def file_callback(outdata, frames, time_info, status):
                 audio_callback(None, outdata, frames, status)
 
+            def browser_callback(indata, frames, time_info, status):
+                outdata = browser_buffer[:frames]
+                audio_callback(indata, outdata, frames, status)
+                if not self.stop.is_set():
+                    self.publish_browser_audio(outdata)
+
+            async def clock_browser_file():
+                deadline = loop.time()
+                while not self.stop.is_set() and not playback_finished.is_set():
+                    browser_callback(None, FRAME_SAMPLES, None, None)
+                    deadline = max(deadline + FRAME_SAMPLES / RATE, loop.time())
+                    await asyncio.sleep(deadline - loop.time())
+
             async def capture_audio():
                 nonlocal settings, sent, file_ending
                 while not self.stop.is_set():
                     try:
                         await asyncio.wait_for(available.wait(), 2)
                     except TimeoutError:
-                        raise RuntimeError("The PortAudio stream stopped delivering audio blocks.") from None
+                        raise RuntimeError("The audio stream stopped delivering audio blocks.") from None
                     available.clear()
                     updated = model_settings(self.params)
                     if updated != settings:
@@ -693,11 +797,23 @@ class Player:
                 while not self.stop.is_set():
                     await asyncio.sleep(0.05)
 
-            open_stream = (sd.OutputStream(**audio, callback=file_callback) if file_mode
-                           else sd.Stream(**audio, callback=mic_callback))
+            workers = [capture_audio, play_audio, wait_for_stop]
+            if browser_output:
+                browser_buffer = np.empty_like(monitor_buffer)
+            if browser_output and file_mode:
+                open_stream = nullcontext()
+                workers.append(clock_browser_file)
+            else:
+                import sounddevice as sd
+
+                if browser_output:
+                    open_stream = sd.InputStream(**audio, callback=browser_callback)
+                elif file_mode:
+                    open_stream = sd.OutputStream(**audio, callback=file_callback)
+                else:
+                    open_stream = sd.Stream(**audio, callback=mic_callback)
             with open_stream:
-                tasks = [asyncio.create_task(coro()) for coro in
-                         (capture_audio, play_audio, wait_for_stop)]
+                tasks = [asyncio.create_task(worker()) for worker in workers]
                 try:
                     done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
@@ -765,6 +881,8 @@ class Panel(BaseHTTPRequestHandler):
             self.send_json(200, self.server.player.status())
         elif self.path == "/api/meters":
             self.stream_meters()
+        elif self.path == "/api/browser-audio":
+            self.stream_browser_audio()
         elif self.path == "/api/video.mjpg":
             feed = self.server.player.video.feed
             if feed is None:
@@ -776,12 +894,40 @@ class Panel(BaseHTTPRequestHandler):
                 "/": ("index.html", "text/html"),
                 "/app.css": ("app.css", "text/css"),
                 "/app.js": ("app.js", "text/javascript"),
+                "/browser_audio.js": ("browser_audio.js", "text/javascript"),
             }
             if self.path in assets:
                 name, content_type = assets[self.path]
                 self.reply(200, WEB.joinpath(name).read_bytes(), f"{content_type}; charset=utf-8")
             else:
                 self.send_error(404)
+
+    def stream_browser_audio(self):
+        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin"):
+            self.send_error(403)
+            return
+        player = self.server.player
+        with player.browser_audio:
+            sequence = player.browser_sequence
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.end_headers()
+        self.connection.settimeout(2)
+        try:
+            while not player.quit.is_set():
+                with player.browser_audio:
+                    player.browser_audio.wait_for(lambda: player.browser_sequence != sequence, timeout=1)
+                    available = player.browser_sequence - sequence
+                    blocks = list(player.browser_blocks)[-available:] if available else ()
+                    sequence = player.browser_sequence
+                if select.select([self.connection], [], [], 0)[0]:
+                    return
+                for block in blocks:
+                    self.wfile.write(block)
+        except OSError:
+            pass
 
     def stream_video(self, video):
         self.send_response(200)

@@ -45,9 +45,10 @@ def measure_recording(recorded, probe, starts, rate):
     raise RuntimeError("No repeatable test clicks were detected. Check the loopback or speaker-to-mic path.")
 
 
-def measure_round_trip(open_stream, stop, rate, block_size, input_channels):
+def measure_round_trip(open_stream, stop, rate, block_size, input_channels, *, browser_output=None):
     probe = probe_signal(rate)
-    starts = [4 * block_size + round(index * 0.42 * rate) for index in range(5)]
+    preroll_blocks = 8 if browser_output is not None else 4
+    starts = [preroll_blocks * block_size + round(index * 0.42 * rate) for index in range(5)]
     length = starts[-1] + round(0.38 * rate)
     signal = np.zeros(length, dtype=np.float32)
     for start in starts:
@@ -72,14 +73,26 @@ def measure_round_trip(open_stream, stop, rate, block_size, input_channels):
         if end == length:
             finished.set()
 
-    with open_stream(callback) as stream:
+    if browser_output is not None:
+        stereo = np.empty((block_size, 2), dtype=np.float32)
+
+        def input_callback(indata, frames, time_info, status):
+            outdata = stereo[:frames]
+            callback(indata, outdata, frames, time_info, status)
+            browser_output(outdata)
+
+        stream_callback = input_callback
+    else:
+        stream_callback = callback
+
+    with open_stream(stream_callback) as stream:
         deadline = monotonic() + length / rate + 4
         while not finished.wait(0.1):
             if stop.is_set():
                 return None
             if monotonic() >= deadline or not stream.active:
                 raise RuntimeError("PortAudio stopped before the round-trip measurement finished.")
-        io_latency = tuple(value * 1000 for value in stream.latency)
+        io_latency = tuple(value * 1000 for value in np.atleast_1d(stream.latency))
 
     if xrun:
         raise RuntimeError("The audio stream reported an overrun or underrun. Measure again.")

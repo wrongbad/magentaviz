@@ -22,7 +22,7 @@ from transformers import Qwen2TokenizerFast, Qwen3ForCausalLM
 
 from . import taef2
 from .model_paths import FLUX_REPO
-from .pcm_steering import JPEG_HEADER, PCM_STEERING_FORMAT, PITCH_NOTES
+from .pcm_steering import JPEG_HEADER, MAX_VIDEO_PACKET_BYTES, PCM_STEERING_FORMAT, PITCH_NOTES
 
 BASIS_SIZE = 64
 TEXT_LENGTH = 64
@@ -117,7 +117,11 @@ class Renderer:
 
     def reset(self):
         self.state = self.initial_state.float()
-        self.coefficients = None
+        self.pitch_mean = None
+        self.previous_pitches = None
+        self.pitch_step_average = 1.0
+        self.steering_frames = 0
+        self.steering_direction = None
 
     def velocity(self, latent, timestep, prompt, text_ids):
         torch.compiler.cudagraph_mark_step_begin()
@@ -131,22 +135,44 @@ class Renderer:
             return_dict=False,
         )[0]
 
-    def smooth_coefficients(self, coefficients):
-        coefficients = coefficients / (coefficients.norm() + 1e-6)
-        if self.coefficients is not None:
-            coefficients = coefficients.lerp(self.coefficients, self.smoothing)
-            coefficients = coefficients / (coefficients.norm() + 1e-6)
-        self.coefficients = coefficients
-        return coefficients
-
     def advance_pcm(self, pitches, kick, crash, activity):
-        harmony = self.smooth_coefficients(pitches @ self.pcm_projection)
-        # The crash envelope carries momentum along a direction perpendicular to harmony.
-        lateral = self.crash_direction - (self.crash_direction @ harmony) * harmony
-        coefficients = harmony + 0.40 * crash * lateral
-        coefficients = coefficients / (coefficients.norm() + 1e-6)
-        timestep = (self.alpha + 0.55 * (1 - self.alpha) * kick) * activity
-        self.denoise(coefficients, pitches.new_tensor(timestep))
+        if activity <= 0:
+            return
+
+        flux = 0.0
+        if self.pitch_mean is None:
+            self.pitch_mean = pitches
+            centered = pitches
+        else:
+            step = (pitches - self.previous_pitches).norm().item()
+            self.pitch_step_average = 0.96 * self.pitch_step_average + 0.04 * max(step, 1e-4)
+            flux = min(step / self.pitch_step_average, 2.5)
+            mean_rate = 0.15 if self.steering_frames < 20 else 0.008
+            self.pitch_mean = self.pitch_mean.lerp(pitches, mean_rate)
+            centered = pitches - self.pitch_mean
+        self.previous_pitches = pitches
+        self.steering_frames += 1
+
+        harmony = centered @ self.pcm_projection
+        magnitude = harmony.norm()
+        if magnitude > 1e-6:
+            harmony = harmony / magnitude
+            if self.steering_direction is not None:
+                harmony = harmony.lerp(self.steering_direction, self.smoothing)
+            blended_norm = harmony.norm()
+            if blended_norm > 1e-6:
+                self.steering_direction = harmony / blended_norm
+
+        direction = self.steering_direction
+        if direction is None:
+            return
+        # A crash briefly bends the noise direction sideways while its envelope decays.
+        lateral = self.crash_direction - (self.crash_direction @ direction) * direction
+        coefficients = direction + 0.40 * crash * lateral
+        coefficients = coefficients / coefficients.norm()
+        timestep = min(max(self.alpha + 0.65 * 0.14 * max(0.0, flux - 1.15), 0.20), 0.98)
+        timestep = min(timestep + 0.55 * (1 - timestep) * kick, 0.98)
+        self.denoise(coefficients, pitches.new_tensor(timestep * activity))
 
     def denoise(self, coefficients, timestep):
         # The incoming audio is already on the CPU. Transfer only its projection and timestep.
@@ -172,7 +198,7 @@ class Renderer:
         rgb = self.decode(latent)[0].permute(1, 2, 0)
         pixels = rgb.float().clamp_(0, 1).mul_(255).round_().byte().contiguous().cpu().numpy()
         output = BytesIO()
-        Image.fromarray(pixels).save(output, format="JPEG", quality=85)
+        Image.fromarray(pixels).save(output, format="JPEG", quality=92)
         return output.getvalue()
 
 
@@ -191,6 +217,8 @@ def main():
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as frames, ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="klein-prompt",
     ) as executor:
+        # Unix datagrams are limited by the sending socket's buffer.
+        frames.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, MAX_VIDEO_PACKET_BYTES)
         frames.bind(str(args.socket_dir / "vectors"))
         jpeg_path = str(args.socket_dir / "jpeg")
         settings = json.loads(settings_path.read_text())

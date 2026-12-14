@@ -1,4 +1,5 @@
 from argparse import Namespace
+from collections import deque
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -8,7 +9,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from magentaviz.cli import Player, validate
+import numpy as np
+
+from magentaviz.cli import FRAME_SAMPLES, RATE, Player, validate
 from magentaviz.live_video_feed import manage_video
 from magentaviz.omni import music_server_url
 from magentaviz.preferences import Preferences
@@ -48,6 +51,67 @@ class ControlsTests(unittest.TestCase):
         with patch("magentaviz.cli.scan_devices", return_value=(devices, "")):
             restored = Player(arguments(), "ws://localhost", None, Preferences())
             self.assertEqual(restored.devices, {"input_device": 1, "output_device": 2})
+
+    def test_browser_is_a_persistent_output_without_portaudio_devices(self):
+        video = SimpleNamespace(status=lambda: {})
+        with patch("magentaviz.cli.scan_devices", return_value=([], "PortAudio unavailable")):
+            player = Player(arguments(), "ws://localhost", video, Preferences())
+            player.play = True
+            player.update(validate({"output_device": "browser"}))
+            self.assertTrue(player.play)
+            self.assertTrue(player.stop.is_set())
+            self.assertFalse(player.status()["can_calibrate"])
+            with self.assertRaises(ValueError):
+                validate({"input_device": "browser"})
+            restored = Player(arguments(), "ws://localhost", video, Preferences())
+            self.assertEqual(restored.devices["output_device"], "browser")
+
+    def test_browser_buffer_change_updates_deadline_and_resets_calibration(self):
+        video = SimpleNamespace(status=lambda: {})
+        with patch("magentaviz.cli.scan_devices", return_value=([], "")):
+            player = Player(arguments(), "ws://localhost", video, Preferences())
+            player.update(validate({"output_device": "browser", "play": True}))
+            original_deadline = player.status()["reply_deadline_ms"]
+            player.roundtrip_samples = 6000
+            player.stop.clear()
+            player.update(validate({"browser_buffer_ms": 20}))
+            status = player.status()
+            self.assertTrue(player.stop.is_set())
+            self.assertTrue(status["play"])
+            self.assertFalse(status["hardware_latency_calibrated"])
+            self.assertEqual(status["reply_deadline_ms"], original_deadline + 40)
+            restored = Player(arguments(), "ws://localhost", video, Preferences())
+            self.assertEqual(restored.browser_buffer_ms, 20)
+
+    def test_browser_calibration_measures_the_returned_probe(self):
+        video = SimpleNamespace(status=lambda: {})
+        with patch("magentaviz.cli.scan_devices", return_value=([], "")):
+            player = Player(arguments(), "ws://localhost", video, Preferences())
+        player.update(validate({"output_device": "browser", "play": True}))
+        self.assertTrue(player.status()["can_calibrate"])
+        player.update(validate({"calibrate": True}))
+        self.assertTrue(player.calibrating)
+        self.assertTrue(player.play)
+
+        @contextmanager
+        def input_stream(*, callback, **settings):
+            self.assertEqual(settings["channels"], 1)
+            feedback = deque([np.zeros((FRAME_SAMPLES, 1), dtype=np.float32)] * 4)
+            for _ in range(65):
+                callback(feedback.popleft(), FRAME_SAMPLES, None, None)
+                pcm = np.frombuffer(player.browser_blocks[-1], dtype="<i2").reshape(-1, 2)
+                np.testing.assert_array_equal(pcm[:, 0], pcm[:, 1])
+                feedback.append(pcm[:, :1].astype(np.float32) / 32768)
+            yield SimpleNamespace(active=True, latency=0.010)
+
+        fake_sounddevice = SimpleNamespace(
+            InputStream=input_stream, Stream=None,
+            query_devices=lambda *args: {"name": "loopback mic", "max_input_channels": 1},
+        )
+        with patch.dict("sys.modules", {"sounddevice": fake_sounddevice}):
+            player.calibrate()
+        self.assertEqual(player.roundtrip_samples, round(0.16 * RATE))
+        self.assertEqual(player.spread_samples, 0)
 
     def test_video_toggle_stops_worker_and_preserves_render_settings(self):
         started, stopped = Event(), Event()

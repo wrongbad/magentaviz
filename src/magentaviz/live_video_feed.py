@@ -14,9 +14,8 @@ from threading import Condition, Thread
 from time import monotonic
 
 from .model_paths import checkpoint_ready
-from .pcm_steering import JPEG_HEADER, PCM_STEERING_FORMAT
+from .pcm_steering import JPEG_HEADER, MAX_VIDEO_PACKET_BYTES, PCM_STEERING_FORMAT
 
-MAX_PACKET_BYTES = 128 * 1024
 MAX_PENDING_FRAMES = 40
 VIDEO_LIMITS = {
     "video_alpha": (0, 1),
@@ -124,8 +123,10 @@ class VideoFeed:
             timeout = min(0.25, max(0.001, pending[0][0] - now)) if pending else 0.25
             self.receiver.settimeout(timeout)
             try:
-                packet = self.receiver.recv(MAX_PACKET_BYTES)
+                packet = self.receiver.recv(MAX_VIDEO_PACKET_BYTES + 1)
             except TimeoutError:
+                continue
+            if len(packet) > MAX_VIDEO_PACKET_BYTES:
                 continue
             if packet.startswith(b"S"):
                 result = json.loads(packet[1:])

@@ -8,6 +8,7 @@ import numpy as np
 PITCH_NOTES = range(36, 96)  # C2 through B6, with octaves kept separate.
 PCM_STEERING_FORMAT = struct.Struct(f"<8sd{len(PITCH_NOTES) + 3}f")
 JPEG_HEADER = struct.Struct("<d")
+MAX_VIDEO_PACKET_BYTES = 256 * 1024
 RATE = 48_000
 HOP = 1920
 PITCH_WINDOW = 8 * HOP
